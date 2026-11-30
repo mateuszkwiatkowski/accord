@@ -1,0 +1,15 @@
+// VM test: notify (every OS). accordfixture is installed by guest.sh.
+.{
+    .directories = .{
+        .@"/var/tmp/accord-vm-notify" = .{ .mode = 0o755 },
+    },
+    .files = .{
+        .@"/var/tmp/accord-vm-notify/accordfixture.conf" = .{
+            .content = "A\n",
+            .notify = .{.{ .service = "accordfixture" }},
+        },
+    },
+    .services = .{
+        .accordfixture = .{},
+    },
+}

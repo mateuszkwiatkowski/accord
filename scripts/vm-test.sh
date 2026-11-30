@@ -47,7 +47,7 @@ DISK_SIZE=16G
 SSH_KEY="$CACHE/id_ed25519"
 # The guest's working directory; test/vm/files.zon refers to it by path.
 GUEST_DIR=/var/tmp/accord-vm
-CHECKS="unit detect files packages services users"
+CHECKS="unit detect files packages services users notify actions recovery"
 KEEP=0
 RELEASE=0
 ARCH=aarch64
@@ -204,7 +204,7 @@ stage() {
 	rm -rf "$s"
 	mkdir -p "$s"
 	cp "$OUT/build/$ZIG_TARGET/bin/accord" "$OUT/build/$ZIG_TARGET/bin/accord-test" "$s/"
-	cp "$CONF_DIR"/*.zon "$CONF_DIR/guest.sh" "$CONF_DIR/source.txt" "$s/"
+	cp "$CONF_DIR"/*.zon "$CONF_DIR/guest.sh" "$CONF_DIR/source.txt" "$CONF_DIR/fixture.sh" "$s/"
 	cp "$CONF_DIR/$os.conf" "$s/vm.conf"
 }
 

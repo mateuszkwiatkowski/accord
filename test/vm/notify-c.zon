@@ -1,0 +1,16 @@
+// VM test: notify. Two changed files notify one service: one restart.
+.{
+    .files = .{
+        .@"/var/tmp/accord-vm-notify/accordfixture.conf" = .{
+            .content = "C\n",
+            .notify = .{.{ .service = "accordfixture" }},
+        },
+        .@"/var/tmp/accord-vm-notify/extra.conf" = .{
+            .content = "2\n",
+            .notify = .{.{ .service = "accordfixture", .action = .restart }},
+        },
+    },
+    .services = .{
+        .accordfixture = .{},
+    },
+}

@@ -16,6 +16,7 @@ accord brings your system into accord with declarative manifests. Simple binary,
 - **Cross-Platform**: Debian, Ubuntu, the RHEL family, Alpine and FreeBSD supported now; designed for macOS and the other BSDs
 - **UNIX Philosophy**: Composable, focused tool with clear exit codes
 - **Fail-Fast**: Stop on first error, or opt-out with `allow_failure`
+- **Notifications**: A changed config file restarts or reloads its service, guaranteed even if a run is interrupted
 - **Verbose**: Clear output showing exactly what's happening
 
 ---
@@ -258,6 +259,28 @@ Manage system services (systemd, etc.).
 
 **Init Systems**: systemd, OpenRC (Alpine), rc.d (FreeBSD). Future: sysvinit, launchd.
 
+#### Notifications
+
+Packages, groups, users, directories and files can `.notify` services. When accord changes the resource, the service is restarted (or reloaded) in the services pass:
+
+```zig
+.files = .{
+    .@"/etc/nginx/nginx.conf" = .{
+        .source = "/srv/config/nginx.conf",
+        .notify = .{ .{ .service = "nginx", .action = .reload } },  // default: .restart
+    },
+},
+.services = .{
+    .nginx = .{},
+},
+```
+
+- Several changes notifying one service cause one action; `.restart` wins over `.reload`. A stopped service is started instead.
+- The target must be declared in `.services` and not `.stopped`; anything else is an invalid manifest.
+- **The action is owed until delivered.** accord records it in its state directory (`/var/lib/accord`, `/var/db/accord` on FreeBSD) *before* changing the file and forgets it only once the service has been restarted and reports running. If a run is interrupted, or the restart fails, the next run restarts the service even though the file is already right. A run that dies right after the restart may restart once more: at least once, never lost.
+- If a resource notifying a service fails (with `allow_failure`), the service is left alone, and the action stays owed.
+- `accord pending` lists owed actions; `accord pending --cancel=nginx` forgets them.
+
 ---
 
 #### Users
@@ -368,9 +391,10 @@ By default, accord stops on first error (fail-fast). Override per-resource:
 
 ```bash
 accord apply [OPTIONS] MANIFEST
+accord pending [--cancel=SERVICE] [--state-dir=DIR]
 ```
 
-Apply configuration from manifest file.
+`apply` applies configuration from a manifest file. `pending` lists the service restarts and reloads still owed by earlier changes (see [Notifications](#notifications)).
 
 ### Options
 
@@ -391,6 +415,9 @@ accord apply --log-level=verbose manifest.zon # All checks (default)
 accord apply --log-level=debug manifest.zon   # Debug details
 ```
 
+**`--state-dir=DIR`**  
+Where owed service actions and the run lock are kept. Default: `/var/lib/accord` (Linux) or `/var/db/accord` as root, `~/.local/state/accord` otherwise. One apply at a time holds the lock; a second one exits 1.
+
 **`--version, -V`**  
 Show version information.
 
@@ -402,7 +429,7 @@ Show help message.
 accord uses UNIX-standard exit codes:
 
 - **0**: Success - all resources satisfied or applied
-- **1**: General error
+- **1**: General error (including an unusable state directory, or another run holding its lock)
 - **2**: Invalid manifest (parse error); nothing is applied
 - **4**: Resource operation failed
 

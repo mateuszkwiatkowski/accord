@@ -4,7 +4,7 @@
 # everything into. One check per invocation; exit status is the verdict and
 # stdout/stderr is the check's log.
 #
-#   sh guest.sh unit|detect|files|packages|services|users
+#   sh guest.sh unit|detect|files|packages|services|users|notify|actions|recovery
 #
 # vm.conf (the OS's test/vm/<os>.conf) supplies EXPECT_DETECT and SERVICE.
 
@@ -254,10 +254,430 @@ check_users() {
 	assert_idempotent users-groups-absent.zon
 }
 
+# Run accord expecting exit status $1 (not 0), and show its output
+accord_exits() {
+	want=$1
+	shift
+	printf '$ accord %s\n' "$*"
+	"$ACCORD" "$@" > accord.out 2>&1
+	rc=$?
+	cat accord.out
+	[ "$rc" -eq "$want" ] || fail "accord $* exited $rc, expected $want"
+}
+
+# Wait up to a minute for the shell condition $1
+wait_for() {
+	i=0
+	until eval "$1"; do
+		i=$((i + 1))
+		[ "$i" -lt 60 ] || return 1
+		sleep 1
+	done
+}
+
+# Act on service $2 behind accord's back: start|stop|enable|disable|reset
+svc() {
+	if command -v systemctl > /dev/null; then
+		case "$1" in
+		reset) systemctl reset-failed "$2" ;;
+		*) systemctl "$1" "$2" ;;
+		esac
+	elif command -v rc-service > /dev/null; then
+		case "$1" in
+		enable) rc-update add "$2" default ;;
+		disable) rc-update del "$2" default ;;
+		reset) rc-service "$2" zap ;;
+		*) rc-service "$2" "$1" ;;
+		esac
+	else
+		case "$1" in
+		start | stop) service "$2" "one$1" ;;
+		reset) ;;
+		*) service "$2" "$1" ;;
+		esac
+	fi
+}
+
+NOTIFY_DIR=/var/tmp/accord-vm-notify
+STATE=--state-dir=/var/tmp/accord-vm-notify.state
+
+# Install fixture.sh as service $1 for this OS's init system, with a reload
+# command unless $2 is "noreload"
+install_service() {
+	bin="/usr/local/sbin/$1"
+	mkdir -p /usr/local/sbin
+	install -m 0755 fixture.sh "$bin"
+	if command -v systemctl > /dev/null; then
+		{
+			# No start rate limit: the checks restart it often in a few seconds
+			printf '[Unit]\nDescription=accord notify test fixture\nStartLimitIntervalSec=0\n\n'
+			printf '[Service]\nType=oneshot\nRemainAfterExit=yes\n'
+			printf 'ExecStart=%s start\nExecStop=%s stop\n' "$bin" "$bin"
+			[ "${2:-}" = noreload ] || printf 'ExecReload=%s reload\n' "$bin"
+			printf '\n[Install]\nWantedBy=multi-user.target\n'
+		} > "/etc/systemd/system/$1.service"
+		systemctl daemon-reload
+	elif command -v rc-service > /dev/null; then
+		{
+			printf '#!/sbin/openrc-run\n'
+			printf 'start() { %s start; }\nstop() { %s stop; }\n' "$bin" "$bin"
+			[ "${2:-}" = noreload ] || printf 'extra_started_commands=reload\nreload() { %s reload; }\n' "$bin"
+		} > "/etc/init.d/$1"
+		chmod 0755 "/etc/init.d/$1"
+	else
+		{
+			printf '#!/bin/sh\n# PROVIDE: %s\n. /etc/rc.subr\n' "$1"
+			printf 'name=%s\nrcvar=%s_enable\n' "$1" "$1"
+			printf 'start_cmd="%s start"\nstop_cmd="%s stop"\nstatus_cmd="%s status"\n' "$bin" "$bin" "$bin"
+			[ "${2:-}" = noreload ] || printf 'extra_commands=reload\nreload_cmd="%s reload"\n' "$bin"
+			# shellcheck disable=SC2016
+			printf 'load_rc_config $name\nrun_rc_command "$1"\n'
+		} > "/usr/local/etc/rc.d/$1"
+		chmod 0755 "/usr/local/etc/rc.d/$1"
+	fi
+}
+
+# A clean slate for a notify check: fixture services installed, stopped and
+# disabled, no config, logs or owed actions
+notify_setup() {
+	for s in accordfixture accordfixture_noreload; do
+		if [ -e "/usr/local/sbin/$s" ]; then
+			{ svc stop "$s"; svc reset "$s"; svc disable "$s"; } > /dev/null 2>&1
+		fi
+	done
+	rm -rf "$NOTIFY_DIR" /var/tmp/accord-vm-notify.state
+	install_service accordfixture
+	install_service accordfixture_noreload noreload
+}
+
+# What service $1 (default accordfixture) has logged: "start:A reload:B ..."
+fixture_log() {
+	cat "$NOTIFY_DIR/${1:-accordfixture}.log" 2> /dev/null | tr '\n' ' ' | sed 's/ $//'
+}
+
+assert_log() {
+	assert_eq "${2:-accordfixture} log" "$(fixture_log "${2:-}")" "$1"
+}
+
+# Manifest $1.zon: service $2 running, its config $3 notifying it of a $4
+fixture_manifest() {
+	cat > "$1.zon" <<-EOF
+		.{
+		    .directories = .{ .@"$NOTIFY_DIR" = .{ .mode = 0o755 } },
+		    .files = .{
+		        .@"$NOTIFY_DIR/$2.conf" = .{
+		            .content = "$3\n",
+		            .notify = .{.{ .service = "$2", .action = .$4 }},
+		        },
+		    },
+		    .services = .{ .$2 = .{} },
+		}
+	EOF
+}
+
+# `accord pending` lists "$1 $2" (service, action)
+assert_owed() {
+	"$ACCORD" "$STATE" pending > pending.out 2>&1
+	grep -q "^$1 $2 " pending.out || { cat pending.out; fail "$2 of $1 is not owed"; }
+	echo "ok: $2 of $1 owed"
+}
+
+assert_nothing_owed() {
+	"$ACCORD" "$STATE" pending > pending.out 2>&1
+	grep -q 'No pending' pending.out || { cat pending.out; fail "actions still owed"; }
+	echo "ok: nothing owed"
+}
+
+# Delivery: the restart owed by a config change survives accord being killed
+check_notify() {
+	notify_setup
+
+	step "first apply: the new service starts once, with config A"
+	accord "$STATE" apply notify-a.zon
+	assert_log "start:A"
+	accord "$STATE" apply notify-a.zon
+	assert_idempotent notify-a.zon
+	assert_log "start:A"
+
+	step "accord is killed after writing config B, before the restart"
+	mkfifo "$NOTIFY_DIR/blocker"
+	"$ACCORD" "$STATE" apply notify-b.zon > accord.out 2>&1 &
+	pid=$!
+	wait_for "grep -qx B $NOTIFY_DIR/accordfixture.conf 2> /dev/null" ||
+		{ kill -9 "$pid"; cat accord.out; fail "accordfixture.conf never became B"; }
+	sleep 1
+	kill -9 "$pid"
+	wait "$pid" 2> /dev/null
+	cat accord.out
+	assert_log "start:A"
+	rm "$NOTIFY_DIR/blocker"
+	echo unblocked > "$NOTIFY_DIR/blocker"
+
+	step "pending and dry run show the owed restart, and deliver nothing"
+	printf '$ accord pending\n'
+	"$ACCORD" "$STATE" pending | tee pending.out
+	grep -q "^accordfixture restart File $NOTIFY_DIR/accordfixture.conf\$" pending.out || fail "restart not listed"
+	accord "$STATE" --dry-run apply notify-b.zon
+	grep -q 'Service accordfixture... would restart' accord.out || fail "dry run does not show the restart"
+	assert_log "start:A"
+	assert_owed accordfixture restart
+
+	step "the next run delivers it: config B is loaded"
+	accord "$STATE" apply notify-b.zon
+	assert_log "start:A start:B"
+	accord "$STATE" apply notify-b.zon
+	assert_idempotent notify-b.zon
+	assert_log "start:A start:B"
+	assert_nothing_owed
+
+	step "two changed files notify it: one restart"
+	accord "$STATE" apply notify-c.zon
+	assert_log "start:A start:B start:C"
+	accord "$STATE" apply notify-c.zon
+	assert_idempotent notify-c.zon
+	assert_log "start:A start:B start:C"
+}
+
+# Actions: reload, coalescing, start instead of restart, enable is no
+# delivery, directories and packages as sources, a service without reload
+check_actions() {
+	notify_setup
+	conf="$NOTIFY_DIR/accordfixture.conf"
+
+	step "a new service is started once, not also restarted"
+	fixture_manifest act accordfixture A restart
+	accord "$STATE" apply act.zon
+	assert_log "start:A"
+
+	step ".reload reloads the running service with the new config"
+	fixture_manifest act accordfixture B reload
+	accord "$STATE" apply act.zon
+	assert_log "start:A reload:B"
+	accord "$STATE" apply act.zon
+	assert_idempotent act.zon
+	assert_log "start:A reload:B"
+
+	step "a reload and a restart owed in one run: one restart"
+	cat > both.zon <<-EOF
+		.{
+		    .files = .{
+		        .@"$conf" = .{ .content = "C\n", .notify = .{.{ .service = "accordfixture", .action = .reload }} },
+		        .@"$NOTIFY_DIR/extra.conf" = .{ .content = "1\n", .notify = .{.{ .service = "accordfixture" }} },
+		    },
+		    .services = .{ .accordfixture = .{} },
+		}
+	EOF
+	accord "$STATE" apply both.zon
+	assert_log "start:A reload:B start:C"
+
+	step "a service stopped by hand is started once, with the new config"
+	svc stop accordfixture
+	fixture_manifest act accordfixture D restart
+	accord "$STATE" apply act.zon
+	assert_log "start:A reload:B start:C start:D"
+	assert_eq "state" "$(service_state accordfixture)" "running enabled"
+
+	step "a service only disabled at boot is enabled, not restarted"
+	svc disable accordfixture
+	accord "$STATE" apply act.zon
+	grep -q 'Summary: .* 1 applied, 0 failed' accord.out || fail "enabling was not the one change"
+	assert_eq "state" "$(service_state accordfixture)" "running enabled"
+	assert_log "start:A reload:B start:C start:D"
+
+	step "a directory notifies when created and when its mode is repaired"
+	cat > dir.zon <<-EOF
+		.{
+		    .directories = .{ .@"$NOTIFY_DIR/sub" = .{ .mode = 0o750, .notify = .{.{ .service = "accordfixture" }} } },
+		    .services = .{ .accordfixture = .{} },
+		}
+	EOF
+	accord "$STATE" apply dir.zon
+	assert_log "start:A reload:B start:C start:D start:D"
+	chmod 0700 "$NOTIFY_DIR/sub"
+	accord "$STATE" apply dir.zon
+	assert_log "start:A reload:B start:C start:D start:D start:D"
+	accord "$STATE" apply dir.zon
+	assert_idempotent dir.zon
+	log="$(fixture_log)"
+
+	step "a package notifies when installed and when removed"
+	! pkg_installed tree || fail "tree must not be installed yet"
+	for state in installed absent; do
+		cat > "pkg-$state.zon" <<-EOF
+			.{
+			    .package_cache = .{},
+			    .packages = .{ .tree = .{ .state = .$state, .notify = .{.{ .service = "accordfixture" }} } },
+			    .services = .{ .accordfixture = .{} },
+			}
+		EOF
+		log="$log start:D"
+		accord "$STATE" apply "pkg-$state.zon"
+		assert_log "$log"
+		# The package cache always refreshes: no idempotency summary
+		accord "$STATE" apply "pkg-$state.zon"
+		assert_log "$log"
+	done
+	! pkg_installed tree || fail "tree is still installed"
+
+	step "a service without a reload fails .reload, which stays owed"
+	fixture_manifest noreload accordfixture_noreload X reload
+	accord "$STATE" apply noreload.zon
+	assert_log "start:X" accordfixture_noreload
+	fixture_manifest noreload accordfixture_noreload Y reload
+	if command -v rc-service > /dev/null; then
+		# OpenRC gives every script a reload that, without a supervisor,
+		# succeeds doing nothing: accord cannot tell. Documented in
+		# accord-resources(7); this pins the behavior down.
+		accord "$STATE" apply noreload.zon
+		assert_log "start:X" accordfixture_noreload
+		assert_nothing_owed
+		return
+	fi
+	accord_exits 4 "$STATE" apply noreload.zon
+	grep -q 'reload failed' accord.out || fail "no reload failure reported"
+	assert_log "start:X" accordfixture_noreload
+	assert_owed accordfixture_noreload reload
+	accord "$STATE" pending --cancel=accordfixture_noreload
+	assert_nothing_owed
+}
+
+# Recovery: failed restarts and inputs, a crash mid-restart, the lock, the
+# state directory, actions owed to services the manifest does not run
+check_recovery() {
+	notify_setup
+	conf="$NOTIFY_DIR/accordfixture.conf"
+	fixture_manifest rec accordfixture A restart
+	accord "$STATE" apply rec.zon
+	assert_log "start:A"
+
+	step "a failed restart stays owed; the next run retries it"
+	touch "$NOTIFY_DIR/accordfixture.fail"
+	fixture_manifest rec accordfixture B restart
+	accord_exits 4 "$STATE" apply rec.zon
+	assert_log "start:A"
+	assert_owed accordfixture restart
+	rm "$NOTIFY_DIR/accordfixture.fail"
+	accord "$STATE" apply rec.zon
+	assert_log "start:A start:B"
+	assert_nothing_owed
+	accord "$STATE" apply rec.zon
+	assert_idempotent rec.zon
+
+	step "a failed input withholds the restart; the next run delivers it"
+	cat > partial.zon <<-EOF
+		.{
+		    .files = .{
+		        .@"$conf" = .{ .content = "C\n", .notify = .{.{ .service = "accordfixture" }} },
+		        .@"$NOTIFY_DIR/missing/extra.conf" = .{
+		            .content = "1\n",
+		            .allow_failure = true,
+		            .notify = .{.{ .service = "accordfixture" }},
+		        },
+		    },
+		    .services = .{ .accordfixture = .{} },
+		}
+	EOF
+	accord_exits 4 "$STATE" apply partial.zon
+	grep -q 'withheld' accord.out || fail "the restart was not withheld"
+	grep -qx C "$conf" || fail "accordfixture.conf is not C"
+	assert_log "start:A start:B"
+	assert_owed accordfixture restart
+	mkdir "$NOTIFY_DIR/missing"
+	accord "$STATE" apply partial.zon
+	assert_log "start:A start:B start:C"
+	accord "$STATE" apply partial.zon
+	assert_idempotent partial.zon
+
+	step "accord killed during the restart: the next run restarts again"
+	fixture_manifest rec accordfixture D restart
+	mkfifo "$NOTIFY_DIR/accordfixture.gate"
+	"$ACCORD" "$STATE" apply rec.zon > accord.out 2>&1 &
+	pid=$!
+	# Stopped: the start is waiting at the gate
+	wait_for "[ ! -e $NOTIFY_DIR/accordfixture.running ]" ||
+		{ kill -9 "$pid"; cat accord.out; fail "the restart never began"; }
+	sleep 1
+	kill -9 "$pid"
+	wait "$pid" 2> /dev/null
+	cat accord.out
+	echo open > "$NOTIFY_DIR/accordfixture.gate" &
+	wait_for "[ -e $NOTIFY_DIR/accordfixture.running ]" || fail "the interrupted start never finished"
+	rm "$NOTIFY_DIR/accordfixture.gate"
+	assert_log "start:A start:B start:C start:D"
+	assert_owed accordfixture restart
+	accord "$STATE" apply rec.zon
+	assert_log "start:A start:B start:C start:D start:D"
+	assert_nothing_owed
+	accord "$STATE" apply rec.zon
+	assert_idempotent rec.zon
+
+	step "a second apply exits 1 while another holds the lock"
+	mkfifo "$NOTIFY_DIR/blocker"
+	cat > lock.zon <<-EOF
+		.{
+		    .files = .{
+		        .@"$conf" = .{ .content = "E\n", .notify = .{.{ .service = "accordfixture" }} },
+		        .@"$NOTIFY_DIR/copy" = .{ .source = "$NOTIFY_DIR/blocker" },
+		    },
+		    .services = .{ .accordfixture = .{} },
+		}
+	EOF
+	"$ACCORD" "$STATE" apply lock.zon > first.out 2>&1 &
+	pid=$!
+	wait_for "grep -q 'copy... needs changes' first.out" ||
+		{ kill -9 "$pid"; cat first.out; fail "the first apply never blocked"; }
+	accord_exits 1 "$STATE" apply rec.zon
+	grep -q 'another accord run holds' accord.out || fail "no lock message"
+	kill -9 "$pid"
+	wait "$pid" 2> /dev/null
+	rm "$NOTIFY_DIR/blocker"
+	# Killed after writing E: a restart is owed for the steps below
+	assert_owed accordfixture restart
+
+	step "an unsafe state directory stops the run before it changes anything"
+	fixture_manifest rec accordfixture F restart
+	chmod 0777 /var/tmp/accord-vm-notify.state
+	accord_exits 1 "$STATE" apply rec.zon
+	grep -q 'writable by nobody else' accord.out || fail "no state directory message"
+	grep -qx E "$conf" || fail "applied despite a world-writable state directory"
+	chmod 0700 /var/tmp/accord-vm-notify.state
+	chown nobody /var/tmp/accord-vm-notify.state
+	accord_exits 1 "$STATE" apply rec.zon
+	grep -qx E "$conf" || fail "applied despite a state directory owned by nobody"
+	chown 0 /var/tmp/accord-vm-notify.state
+	assert_owed accordfixture restart
+
+	step "an action owed to a service the manifest does not declare is kept"
+	cat > other.zon <<-EOF
+		.{ .directories = .{ .@"$NOTIFY_DIR" = .{ .mode = 0o755 } } }
+	EOF
+	accord "$STATE" apply other.zon
+	grep -q 'Service accordfixture... action owed, but not in this manifest' accord.out || fail "not reported"
+	assert_owed accordfixture restart
+
+	step "... and not delivered to a service declared stopped"
+	cat > stopped.zon <<-EOF
+		.{ .services = .{ .accordfixture = .{ .state = .stopped, .enabled = false } } }
+	EOF
+	accord "$STATE" apply stopped.zon
+	grep -q 'declared .stopped here: kept' accord.out || fail "not reported"
+	assert_eq "state" "$(service_state accordfixture)" "stopped disabled"
+	assert_owed accordfixture restart
+	assert_log "start:A start:B start:C start:D start:D"
+
+	step "a manifest that runs the service delivers it"
+	fixture_manifest rec accordfixture E restart
+	accord "$STATE" apply rec.zon
+	assert_log "start:A start:B start:C start:D start:D start:E"
+	assert_nothing_owed
+	accord "$STATE" apply rec.zon
+	assert_idempotent rec.zon
+}
+
 case "${1:-}" in
-unit | detect | files | packages | services | users) "check_$1" ;;
+unit | detect | files | packages | services | users | notify | actions | recovery) "check_$1" ;;
 *)
-	echo "usage: $0 unit|detect|files|packages|services|users" >&2
+	echo "usage: $0 unit|detect|files|packages|services|users|notify|actions|recovery" >&2
 	exit 2
 	;;
 esac

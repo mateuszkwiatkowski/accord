@@ -32,7 +32,9 @@
 ```
 accord/
 ├── src/
-│   ├── main.zig              # Entry point, CLI parsing, main loop
+│   ├── main.zig              # Entry point, CLI parsing
+│   ├── cycle.zig             # One apply (read, validate, lock, apply, report); `accord pending`
+│   ├── journal.zig           # Durable service actions owed by .notify; state dir and lock
 │   ├── parser.zig            # ZON manifest parser
 │   ├── system.zig            # Platform detection and abstraction
 │   ├── apply.zig             # Resource application engine
@@ -101,6 +103,12 @@ accord/
 - `1` - General error
 - `2` - Invalid manifest (parse error)
 - `4` - Resource operation failed
+
+#### `cycle.zig` and `journal.zig`
+- `cycle.applyOnce` is the whole apply (manifest → state lock → journal → `apply.applyManifest` → summary) and returns the exit code; it frees everything, so a future daemon calls it in a loop
+- State dir: `/var/lib/accord` (Linux) or `/var/db/accord` as root, XDG state dir otherwise, `--state-dir` overrides. Created 0700, refused if group/other-writable or owned by someone else. `lock` is held (flock, non-blocking: a second apply exits 1) for the whole apply; dry runs read without locking or creating anything
+- `.notify` protocol (the guarantee users get, keep it): `Journal.record` is persisted (synced temp file, rename, synced dir) **before** the notifying resource's `apply`; `Journal.clear` only after the service pass succeeds and the service reports running. Delivery is at least once. A failed notifying resource blocks its targets for the run (service skipped, counted failed, action kept)
+- Entries are keyed by service name, not manifest; owed actions for services the manifest does not declare, or declares `.stopped`, are reported and kept, exit 0 (`accord pending --cancel` drops them)
 
 #### `parser.zig`
 - `std.zig.Ast` + `ZonGen` build the tree; `Parser` walks the top level and each section's keys (paths and names are not known at compile time)
@@ -414,6 +422,7 @@ pub const NewResource = struct {
 - A `NewResourceSpec` struct: every manifest attribute with its default, plus `allow_failure`, without the key field or `base`
 - A `newresources: []NewResource = &.{}` field on `Manifest`
 - A branch in `Parser.parseRoot` that calls `p.section(NewResourceSpec, node, paths)` and copies each entry into a `NewResource`
+- `notify: []const Notify = &.{}` on the spec (copied into `base` with `p.notifies(e)`) if a change to the resource can call for a service restart; targets are resolved after the whole manifest is read
 - The section name in `sections_list`, and tests for the section and a rejected unknown attribute
 
 Without the branch, manifests using the section are rejected as unknown.
@@ -1054,6 +1063,7 @@ Zig **0.17.1**, pinned in `mise.toml` (`mise install`), `build.zig.zon` (`minimu
 - **Cross-compiling**: `zig build install test-bin -Dtarget=aarch64-linux-gnu|aarch64-linux-musl|aarch64-freebsd` builds `accord` and the unit test binary (`bin/accord-test`) for another OS; `scripts/vm-test.sh` relies on it. Anything using `std.c` types must compile for all three: `std.c.Stat` is `void` on Linux, so `utils.getFileOwnership` uses `statx` there.
 - **Version**: `build.zig` imports `.version` from `build.zig.zon` and passes it to the code as `@import("build_options").version` and to the man pages. It is the only place to change it.
 - **Man pages**: write `@VERSION@`/`@DATE@` in `.TH`; `zig build install` stamps them (`-Ddate=YYYY-MM-DD`). A content line starting with `.` (ZON examples) must be written `\&.` or mandoc drops it as an unknown macro. CI runs `mandoc -T lint -W warning` on the installed pages.
+- **Directory fsync**: open the directory with `.iterate = true` first (`journal.syncDir`); a plain `openDir` handle is `O_PATH` on Linux/FreeBSD and `fsync` on it panics with BADF.
 - **Detection line**: `--log-level=debug` prints `os_family=… pkg_manager=… init_system=… user_tool=…` from `SystemInfo.detect`; the VM `detect` check asserts on its exact format.
 
 Testing environments:
@@ -1142,7 +1152,8 @@ defer allocator.free(msg);
 - ✓ Service resource (state and enabled management)
 - ✓ User resource (uid, primary/supplementary groups, membership, shell, home)
 - ✓ Group resource (gid, state)
-- ✓ Unit and integration tests (121 tests)
+- ✓ Unit and integration tests (143 tests)
+- ✓ Notifications: `.notify` restarts/reloads services, durably (journal in the state dir), `accord pending`
 - ✓ CLI with proper flags and exit codes
 
 ### Phase 2: Platform Expansion
@@ -1155,6 +1166,7 @@ defer allocator.free(msg);
 - OpenBSD (pkg_add, rc)
 
 ### Phase 3: Daemon Mode
+- Foreground `accord daemon` calling `cycle.applyOnce` periodically, under the host's init system (next)
 - Optional background mode for continuous enforcement
 - Watch manifest files for changes
 - Periodic checks and convergence

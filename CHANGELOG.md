@@ -5,7 +5,14 @@ the release workflow publishes the section of the tagged version as its release 
 
 ## [Unreleased]
 
+### Added
+- `.notify` on packages, groups, users, directories and files: restart or reload a declared service when the resource changes. Requests coalesce (`.restart` wins over `.reload`); a stopped service is started instead
+- Owed actions are durable: recorded in the state directory before the change and cleared only once the service reports running, so an interrupted run or a failed restart is retried by the next run (at least once)
+- `accord pending` lists owed actions; `--cancel=SERVICE` forgets them. Actions owed to a service the manifest omits or declares `.stopped` are kept and reported, not dropped
+- `--state-dir=DIR`; a lock in it keeps two applies from running at once
+
 ### Changed
+- `apply` (not `--dry-run`) needs a usable state directory: `/var/lib/accord` (Linux) or `/var/db/accord` as root, `~/.local/state/accord` otherwise. It is created 0700, and refused if another user owns or can write it (exit 1)
 - File replacements are staged privately and get their mode and ownership before being renamed into place; new files without a mode are 0600
 - File checks compare `source` contents; mode checks include setuid, setgid and sticky bits; pinned package versions are checked
 - A `.present` file without content or source is created empty if missing

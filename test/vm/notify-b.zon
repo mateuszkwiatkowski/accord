@@ -1,0 +1,20 @@
+// VM test: notify. accordfixture.conf changes; then `copy` is applied, whose
+// source guest.sh first makes a FIFO, so accord blocks there and can be killed
+// after the config changed but before the service pass.
+.{
+    .directories = .{
+        .@"/var/tmp/accord-vm-notify" = .{ .mode = 0o755 },
+    },
+    .files = .{
+        .@"/var/tmp/accord-vm-notify/accordfixture.conf" = .{
+            .content = "B\n",
+            .notify = .{.{ .service = "accordfixture" }},
+        },
+        .@"/var/tmp/accord-vm-notify/copy" = .{
+            .source = "/var/tmp/accord-vm-notify/blocker",
+        },
+    },
+    .services = .{
+        .accordfixture = .{},
+    },
+}

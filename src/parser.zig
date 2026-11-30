@@ -8,6 +8,7 @@ const ServiceResource = @import("resources/service.zig").ServiceResource;
 const PackageCacheResource = @import("resources/package_cache.zig").PackageCacheResource;
 const GroupResource = @import("resources/group.zig").GroupResource;
 const UserResource = @import("resources/user.zig").UserResource;
+const Notify = @import("resources/resource.zig").Notify;
 const output = @import("output.zig");
 
 /// Manifest structure containing all resources, each section in manifest order
@@ -41,6 +42,7 @@ const DirectorySpec = struct {
     owner: ?[]const u8 = null,
     group: ?[]const u8 = null,
     state: DirectoryResource.DirState = .present,
+    notify: []const Notify = &.{},
     allow_failure: bool = false,
 };
 
@@ -51,12 +53,14 @@ const FileSpec = struct {
     owner: ?[]const u8 = null,
     group: ?[]const u8 = null,
     state: FileResource.FileState = .present,
+    notify: []const Notify = &.{},
     allow_failure: bool = false,
 };
 
 const PackageSpec = struct {
     state: PackageResource.PackageState = .installed,
     version: ?[]const u8 = null,
+    notify: []const Notify = &.{},
     allow_failure: bool = false,
 };
 
@@ -69,6 +73,7 @@ const ServiceSpec = struct {
 const GroupSpec = struct {
     gid: ?u32 = null,
     state: GroupResource.GroupState = .present,
+    notify: []const Notify = &.{},
     allow_failure: bool = false,
 };
 
@@ -81,6 +86,7 @@ const UserSpec = struct {
     home: ?[]const u8 = null,
     state: UserResource.UserState = .present,
     remove_home: bool = false,
+    notify: []const Notify = &.{},
     allow_failure: bool = false,
 };
 
@@ -142,6 +148,10 @@ const Parser = struct {
     zoir: *const Zoir,
     path: []const u8,
     message: *?[]u8,
+    /// Every `.notify` target, checked once all services are known
+    refs: std.ArrayList(Ref) = .empty,
+
+    const Ref = struct { node: Zoir.Node.Index, service: []const u8 };
 
     fn parseRoot(p: *Parser, manifest: *Manifest) ParseError!void {
         // Syntax errors: let std.zon report them in its own format
@@ -170,7 +180,7 @@ const Parser = struct {
                 const entries = try p.section(DirectorySpec, node, true);
                 const dirs = try p.arena.alloc(DirectoryResource, entries.len);
                 for (entries, dirs) |e, *dir| dir.* = .{
-                    .base = .{ .allow_failure = e.spec.allow_failure },
+                    .base = .{ .allow_failure = e.spec.allow_failure, .notify = try p.notifies(e) },
                     .path = e.key,
                     .mode = e.spec.mode,
                     .owner = e.spec.owner,
@@ -182,7 +192,7 @@ const Parser = struct {
                 const entries = try p.section(FileSpec, node, true);
                 const files = try p.arena.alloc(FileResource, entries.len);
                 for (entries, files) |e, *file| file.* = .{
-                    .base = .{ .allow_failure = e.spec.allow_failure },
+                    .base = .{ .allow_failure = e.spec.allow_failure, .notify = try p.notifies(e) },
                     .path = e.key,
                     .content = e.spec.content,
                     .source = e.spec.source,
@@ -196,7 +206,7 @@ const Parser = struct {
                 const entries = try p.section(PackageSpec, node, false);
                 const pkgs = try p.arena.alloc(PackageResource, entries.len);
                 for (entries, pkgs) |e, *pkg| pkg.* = .{
-                    .base = .{ .allow_failure = e.spec.allow_failure },
+                    .base = .{ .allow_failure = e.spec.allow_failure, .notify = try p.notifies(e) },
                     .name = e.key,
                     .state = e.spec.state,
                     .version = e.spec.version,
@@ -216,7 +226,7 @@ const Parser = struct {
                 const entries = try p.section(GroupSpec, node, false);
                 const groups = try p.arena.alloc(GroupResource, entries.len);
                 for (entries, groups) |e, *group| group.* = .{
-                    .base = .{ .allow_failure = e.spec.allow_failure },
+                    .base = .{ .allow_failure = e.spec.allow_failure, .notify = try p.notifies(e) },
                     .name = e.key,
                     .gid = e.spec.gid,
                     .state = e.spec.state,
@@ -230,7 +240,7 @@ const Parser = struct {
                     if (e.spec.group) |g| try p.checkAccountName(node, g);
                     for (e.spec.groups) |g| try p.checkAccountName(node, g);
                     user.* = .{
-                        .base = .{ .allow_failure = e.spec.allow_failure },
+                        .base = .{ .allow_failure = e.spec.allow_failure, .notify = try p.notifies(e) },
                         .name = e.key,
                         .uid = e.spec.uid,
                         .group = e.spec.group,
@@ -247,10 +257,27 @@ const Parser = struct {
                 return p.fail(node, true, "unknown section '.{s}' (supported: {s})", .{ name, sections_list });
             }
         }
+
+        // After the loop: a resource may notify a service declared below it
+        for (p.refs.items) |ref| {
+            const target = for (manifest.services) |*svc| {
+                if (std.mem.eql(u8, svc.name, ref.service)) break svc;
+            } else return p.fail(ref.node, true, "notifies service '{s}', which is not in .services", .{ref.service});
+            // A stopped service has no old config loaded: nothing to deliver
+            if (target.state == .stopped) {
+                return p.fail(ref.node, true, "notifies service '{s}', which is declared .stopped", .{ref.service});
+            }
+        }
     }
 
     fn Entry(comptime Spec: type) type {
-        return struct { key: []const u8, spec: Spec };
+        return struct { key: []const u8, spec: Spec, node: Zoir.Node.Index };
+    }
+
+    /// An entry's `.notify` list, remembered for checking against .services
+    fn notifies(p: *Parser, e: anytype) ParseError![]const Notify {
+        for (e.spec.notify) |n| try p.refs.append(p.arena, .{ .node = e.node, .service = n.service });
+        return e.spec.notify;
     }
 
     /// A section is `.{ .key = .{ ...body... }, ... }`; keys are paths when
@@ -274,6 +301,7 @@ const Parser = struct {
             entry.* = .{
                 .key = try p.arena.dupe(u8, key),
                 .spec = try p.typed(Spec, body),
+                .node = body,
             };
         }
         return entries;
@@ -616,4 +644,68 @@ test "reject unknown user attribute and bad names" {
     try expectInvalidWith(".{ .groups = .{ .@\"-r\" = .{} } }", "'-r' is not a valid name");
     try expectInvalidWith(".{ .users = .{ .deploy = .{ .groups = .{\"-f\"} } } }", "'-f' is not a valid group name");
     try expectInvalidWith(".{ .packages = .{ .@\"--force\" = .{} } }", "not a valid name");
+}
+
+test "parse notify, including a service declared later" {
+    const content =
+        \\.{
+        \\    .files = .{
+        \\        .@"/etc/nginx/nginx.conf" = .{
+        \\            .content = "x",
+        \\            .notify = .{ .{ .service = "nginx" }, .{ .service = "cron", .action = .reload } },
+        \\        },
+        \\        .@"/etc/motd" = .{ .content = "hi" },
+        \\    },
+        \\    .packages = .{ .nginx = .{ .notify = .{.{ .service = "nginx" }} } },
+        \\    .services = .{ .nginx = .{}, .cron = .{} },
+        \\}
+    ;
+    var manifest = try parse(testing.allocator, content);
+    defer manifest.deinit();
+
+    const n = manifest.files[0].base.notify;
+    try testing.expectEqual(2, n.len);
+    try testing.expectEqualStrings("nginx", n[0].service);
+    try testing.expectEqual(.restart, n[0].action);
+    try testing.expectEqualStrings("cron", n[1].service);
+    try testing.expectEqual(.reload, n[1].action);
+    try testing.expectEqual(0, manifest.files[1].base.notify.len);
+    try testing.expectEqual(1, manifest.packages[0].base.notify.len);
+}
+
+test "reject notify to unknown or stopped services, and on services" {
+    try expectInvalidWith(
+        \\.{ .files = .{ .@"/etc/x" = .{ .notify = .{.{ .service = "ngnix" }} } }, .services = .{ .nginx = .{} } }
+    , "m.zon:1:17: error: notifies service 'ngnix', which is not in .services");
+    try expectInvalidWith(
+        \\.{ .files = .{ .@"/etc/x" = .{ .notify = .{.{ .service = "nginx" }} } }, .services = .{ .nginx = .{ .state = .stopped } } }
+    , "which is declared .stopped");
+    try expectInvalidWith(
+        \\.{ .files = .{ .@"/etc/x" = .{ .notify = .{.{ .service = "nginx", .action = .bounce }} } }, .services = .{ .nginx = .{} } }
+    , "bounce");
+    try expectInvalidWith(
+        \\.{ .services = .{ .a = .{ .notify = .{.{ .service = "a" }} } } }
+    , "notify");
+}
+
+test "parse notify on every section that has it" {
+    const content =
+        \\.{
+        \\    .services = .{ .app = .{} },
+        \\    .groups = .{ .g = .{ .notify = .{.{ .service = "app" }} } },
+        \\    .users = .{ .u = .{ .notify = .{.{ .service = "app", .action = .reload }} } },
+        \\    .directories = .{ .@"/d" = .{ .notify = .{.{ .service = "app" }} } },
+        \\}
+    ;
+    var manifest = try parse(testing.allocator, content);
+    defer manifest.deinit();
+    try testing.expectEqualStrings("app", manifest.groups[0].base.notify[0].service);
+    try testing.expectEqual(.reload, manifest.users[0].base.notify[0].action);
+    try testing.expectEqual(.restart, manifest.directories[0].base.notify[0].action);
+}
+
+test "reject notify on the package cache" {
+    try expectInvalidWith(
+        \\.{ .package_cache = .{ .notify = .{.{ .service = "app" }} }, .services = .{ .app = .{} } }
+    , "notify");
 }

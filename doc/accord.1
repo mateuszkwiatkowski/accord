@@ -10,6 +10,10 @@ accord \- lightweight configuration management
 [\fIOPTIONS\fR]
 .I MANIFEST
 .br
+.B accord pending
+[\fB\-\-cancel\fR=\fISERVICE\fR]
+[\fB\-\-state\-dir\fR=\fIDIR\fR]
+.br
 .B accord
 .B \-\-version
 .br
@@ -23,16 +27,44 @@ necessary changes (idempotent).
 .PP
 accord follows UNIX philosophy: it's a lightweight tool that runs on-demand,
 applies configuration, and exits with a clear status code. No background processes.
+The only state it keeps between runs is the list of service restarts it still
+owes (see
+.BR NOTIFICATIONS ).
 .SH COMMANDS
 .TP
 .B apply \fIMANIFEST\fR
 Apply configuration from manifest file. Checks current system state, applies
 necessary changes to reach desired state, and reports results.
+.TP
+.B pending
+List the service restarts and reloads that changes made by earlier runs still
+owe (see
+.BR NOTIFICATIONS ),
+one per line on standard output: service, action, and the resource that
+changed. With
+.BR \-\-cancel =\fISERVICE\fR,
+forget the actions owed to
+.I SERVICE
+instead, for example after restarting it by hand or removing it from the
+manifest.
 .SH OPTIONS
 .TP
 .BR \-n ", " \-\-dry\-run
 Show what would change without making any modifications. Useful for testing
 manifests before applying them.
+.TP
+.BR \-\-state\-dir =\fIDIR\fR
+Directory holding the actions owed to services and the lock that keeps two
+runs from applying at once. Default:
+.I /var/lib/accord
+on Linux and
+.I /var/db/accord
+elsewhere when run as root;
+.I $XDG_STATE_HOME/accord
+or
+.I ~/.local/state/accord
+otherwise. Created mode 0700 if missing; accord refuses a directory that
+another user owns or can write.
 .TP
 .BR \-\-log\-level =\fILEVEL\fR
 Set logging verbosity. Available levels:
@@ -63,7 +95,8 @@ accord uses standard UNIX exit codes for scripting:
 Success. All resources satisfied or applied successfully.
 .TP
 .B 1
-General error. An unexpected error occurred.
+General error. An unexpected error occurred, the state directory is unusable,
+or another accord run holds its lock.
 .TP
 .B 2
 Invalid manifest: unreadable, a syntax error, an unknown section or
@@ -73,6 +106,28 @@ line and column.
 .B 4
 Resource operation failed. One or more resources failed to apply, including
 running without the privileges the change needs.
+.SH NOTIFICATIONS
+A resource with a
+.B .notify
+list (see
+.BR accord\-manifest (5))
+makes the services it names owe a restart or reload whenever accord changes
+it. accord records the owed action in
+.I DIR/pending.zon
+.I before
+making the change, and removes it only once the service has been restarted
+(or started, or reloaded) and reported running. So a run that is
+interrupted after writing a config file, or whose restart fails, leaves the
+action owed, and the next run delivers it even though the file is already
+right. A run that dies after the restart but before recording it restarts
+the service again: each owed action is delivered at least once.
+.PP
+A dry run shows owed actions but neither records nor delivers any. An action
+owed to a service the manifest does not declare, or declares
+.BR .stopped ,
+is kept and reported, and the run still succeeds; deliver
+it with a manifest that declares the service, or drop it with
+.BR "accord pending \-\-cancel" .
 .SH EXAMPLES
 .TP
 Apply a manifest:
@@ -98,10 +153,25 @@ else
     echo "Configuration failed with exit code $?"
 fi
 .EE
+.TP
+List restarts still owed:
+.EX
+sudo accord pending
+.EE
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR
 If set (any value), disable colored output.
+.TP
+.BR XDG_STATE_HOME ", " HOME
+Locate the default state directory when not run as root.
+.SH FILES
+.TP
+.IR /var/lib/accord/pending.zon ", " /var/db/accord/pending.zon
+Service actions owed by earlier changes (in the state directory).
+.TP
+.IR /var/lib/accord/lock ", " /var/db/accord/lock
+Held by the running apply.
 .SH NOTES
 accord requires appropriate permissions to modify system state. Most operations
 require root privileges. Use

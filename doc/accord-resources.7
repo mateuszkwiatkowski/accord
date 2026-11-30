@@ -22,6 +22,31 @@ even if this resource fails. If false, accord stops immediately on failure (fail
     },
 }
 .EE
+.TP
+.B notify
+List (default: empty; not on services or the package cache). Services to
+restart or reload whenever accord changes this resource. Each entry is
+.B .{ .service = \(dqname\(dq, .action = .restart }
+with
+.B .restart
+(default) or
+.BR .reload ;
+the service must be declared, and not
+.BR .stopped .
+The action is recorded before the change and kept until delivered, across
+runs if need be. See
+.BR accord\-manifest (5)
+and
+.BR accord (1).
+.PP
+.EX
+\&.files = .{
+    .@"/etc/ssh/sshd_config" = .{
+        .source = "/srv/config/sshd_config",
+        .notify = .{ .{ .service = "sshd", .action = .reload } },
+    },
+}
+.EE
 .SH PACKAGE RESOURCE
 Install or remove system packages.
 .SS Attributes
@@ -295,6 +320,16 @@ runlevel (rc\-update add/del)
 .TP
 .B rc
 (FreeBSD) \- service onestatus/onestart/onestop, service enabled/enable/disable
+.PP
+Notified actions: systemctl restart/reload, rc\-service restart/reload,
+service onerestart/onereload.
+.PP
+OpenRC gives every init script a
+.B reload
+command: one that neither defines it nor uses a supervisor succeeds without
+doing anything, and accord counts the reload delivered. Notify such services
+with
+.BR .restart .
 .TP
 .B sysvinit
 (Legacy Linux) \- Planned
@@ -330,6 +365,12 @@ operations fail with error.
 .PP
 Starting a stopped service and enabling a disabled service are separate operations.
 Only the ones that differ from the current state are performed.
+.PP
+A running service owed an action by a changed resource (see
+.BR notify )
+is restarted or reloaded, and the action is forgotten only once the service
+reports running. A stopped one is started instead. If a resource notifying
+it failed, the service is not touched and counts as failed.
 .PP
 Service names must match system service names exactly (e.g., "nginx", "postgresql",
 "docker").

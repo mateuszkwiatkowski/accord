@@ -14,9 +14,28 @@ pub const ResourceResult = struct {
     changed: bool,
 };
 
+/// What a notified service does when a notifying resource changes
+pub const NotifyAction = enum {
+    reload,
+    restart,
+
+    /// Two requests for one service merge into the stronger one
+    pub fn merge(a: NotifyAction, b: NotifyAction) NotifyAction {
+        return if (a == .restart or b == .restart) .restart else .reload;
+    }
+};
+
+/// `.notify = .{ .{ .service = "nginx", .action = .reload } }` in a manifest
+pub const Notify = struct {
+    service: []const u8,
+    action: NotifyAction = .restart,
+};
+
 /// Common attributes for all resources
 pub const ResourceBase = struct {
     allow_failure: bool = false,
+    /// Services to restart or reload when this resource changes
+    notify: []const Notify = &.{},
 };
 
 // Resource Interface Pattern

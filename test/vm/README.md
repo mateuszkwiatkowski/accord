@@ -61,6 +61,9 @@ minutes once images are cached. 1-3 GB per OS for cached images in `~/.cache/acc
 | `files` | `files.zon`: dry run creates nothing; modes and owner/group by name are right; a second run applies 0; drift is repaired |
 | `packages` | `package-cache.zon` refreshes the index; `tree` is installed, then removed, each idempotent and confirmed by the package database |
 | `services` | `SERVICE` is started+enabled, stopped+disabled, started+enabled again, as reported by the init system itself; each idempotent |
+| `notify` | `fixture.sh` is installed as services `accordfixture` and `accordfixture_noreload` (systemd oneshot, OpenRC or rc.d script, the second without a reload command); each logs `start:<config>` or `reload:<config>` whenever it reads its config. `notify-a.zon` starts `accordfixture` once with config A; `notify-b.zon` writes B and is then `kill -9`ed while blocked on a FIFO, before the services pass; `accord pending` and a dry run show the owed restart without delivering it; the next run restarts it with B; `notify-c.zon` changes two notifying files and restarts it once. Every step is idempotent |
+| `actions` | `.reload` reloads (no start); a reload and a restart owed in one run make one restart; a service stopped by hand is started once with the new config; one merely disabled is enabled and not restarted; a directory (created, then mode repaired) and a package (installed, then removed) notify like files; `.reload` of `accordfixture_noreload` exits 4 and stays owed until `--cancel` (on OpenRC it is a silent no-op, see Gotchas) |
+| `recovery` | a restart that fails exits 4, stays owed and is delivered by the next, unchanged run; a failed `allow_failure` input withholds the restart (config written, service untouched) until it succeeds; accord `kill -9`ed while the service's start blocks on a FIFO gate is followed by a second restart (at least once) and then none; a second apply exits 1 while a first holds the lock; a 0777 or `nobody`-owned state directory exits 1 before changing anything; an action owed to a service the manifest omits, or declares `.stopped`, is kept (exit 0) and delivered by the next manifest that runs it |
 | `users` | `users.zon` creates two groups (one with a fixed gid), a user in them and a file it owns, in one run; `users-exact.zon` drops a group; `users-shell.zon` changes the shell (must be refused on busybox); then the user (with home) and the groups are removed. Every step is checked against `/etc/passwd` and `/etc/group` and is idempotent |
 
 A check stops at its first failure, so a failure hides any later assertion in
@@ -68,18 +71,18 @@ the same check.
 
 ## Current results
 
-As of 2026-11-26, every cell passes on both architectures, with the debug
-builds and with the 0.1.0 release archives (`--release`). Treat any `FAIL` as a
+As of 2026-11-27, every cell passes on both architectures, with the debug
+builds and with release archives (`--release`). Treat any `FAIL` as a
 regression:
 
-| OS | boot | unit | detect | files | packages | services | users |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Ubuntu 26.04 | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
-| Debian 13 | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
-| Debian 13, musl build (`debian-musl`) | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
-| Rocky Linux 10 | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
-| Alpine 3.24 | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
-| FreeBSD 15.1 | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| OS | boot | unit | detect | files | packages | services | users | notify | actions | recovery |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Ubuntu 26.04 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| Debian 13 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| Debian 13, musl build (`debian-musl`) | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| Rocky Linux 10 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| Alpine 3.24 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
+| FreeBSD 15.1 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
 
 On Debian and Ubuntu the unit tests include the apt/dpkg/systemd integration
 tests; elsewhere those 4 skip.
@@ -127,6 +130,23 @@ Copy a `.conf` and fill in:
   It shares Debian's image, so images are fetched before VMs start in parallel.
 - **x86_64 EDK2 is a flash image**: QEMU refuses it with `-bios`, so x86_64
   guests get it as a read-only `pflash` drive.
+- **The notify check kills accord at a known point** without fault injection:
+  a file whose `source` is a FIFO blocks accord in `open(2)` after the
+  notifying file was written. It then becomes a regular file so the same
+  manifest can complete.
+- **The fixture restarts often**, so its systemd unit sets
+  `StartLimitIntervalSec=0`; otherwise the default start rate limit (5 in
+  10 s) fails a restart with "start of the service was attempted too often".
+- **The recovery check kills accord in the middle of a restart**: the
+  fixture's start blocks while `accordfixture.gate` is a FIFO, so the check
+  waits for the stop (its `.running` file gone), kills accord, then opens the
+  gate. The init system finishes that start on its own.
+- **OpenRC (0.63) accepts `reload` for every script.** Without a `reload`
+  function or a supervisor, `default_reload` succeeds and does nothing, so
+  accord reports a `.reload` delivered. The `actions` check pins this down.
+- **fsync needs a readable directory descriptor.** Linux and FreeBSD open
+  directories `O_PATH` unless they are iterated, and fsync on those is EBADF
+  (a panic in Zig), so `journal.zig` reopens the state directory to sync it.
 - **download.freebsd.org can stall.** If `fetch` hangs, download the same file
   from a mirror into `~/.cache/accord-vm/downloads/` yourself; the pinned
   checksum still verifies it.

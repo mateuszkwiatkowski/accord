@@ -92,6 +92,20 @@ pub fn logApply(resource_type: []const u8, name: []const u8, action: []const u8)
     }
 }
 
+/// Log a service action being recorded or still owed
+/// Format: [NOTIFY] Resource name... message
+pub fn logNotify(resource_type: []const u8, name: []const u8, message: []const u8) void {
+    if (@backingInt(current_log_level) < @backingInt(LogLevel.normal)) {
+        return;
+    }
+
+    if (color_enabled) {
+        std.debug.print("{s}[NOTIFY]{s} {s} {s}... {s}\n", .{ Color.yellow, Color.reset, resource_type, name, message });
+    } else {
+        std.debug.print("[NOTIFY] {s} {s}... {s}\n", .{ resource_type, name, message });
+    }
+}
+
 /// Log an error
 /// Format: [ERROR] Resource name: error message
 pub fn logError(resource_type: []const u8, name: []const u8, err_msg: []const u8) void {

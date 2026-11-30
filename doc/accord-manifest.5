@@ -51,6 +51,9 @@ Attributes:
 .IP \(bu 2
 .B allow_failure
 \- Continue on error (default: false)
+.IP \(bu 2
+.B notify
+\- Services to restart or reload when this resource changes (see NOTIFICATIONS)
 .RE
 .SS Files
 Manage file content, permissions, and ownership.
@@ -95,6 +98,9 @@ Attributes:
 .IP \(bu 2
 .B allow_failure
 \- Continue on error
+.IP \(bu 2
+.B notify
+\- Services to restart or reload when this file changes (see NOTIFICATIONS)
 .RE
 .SS Directories
 Ensure directories exist with correct permissions.
@@ -129,6 +135,9 @@ Attributes:
 .IP \(bu 2
 .B allow_failure
 \- Continue on error
+.IP \(bu 2
+.B notify
+\- Services to restart or reload when this directory changes (see NOTIFICATIONS)
 .RE
 .SS Services
 Manage system services.
@@ -268,6 +277,62 @@ directories, and services start with their configuration in place.
 Within a section, resources are applied in the order they appear in the
 manifest, so a parent directory listed before its children is created first.
 There is no automatic dependency resolution.
+.SH NOTIFICATIONS
+Packages, groups, users, directories and files accept a
+.B notify
+list. When accord changes the resource, each listed service is restarted or
+reloaded in the services pass:
+.PP
+.EX
+\&.{
+    .files = .{
+        .@"/etc/nginx/nginx.conf" = .{
+            .source = "/srv/config/nginx.conf",
+            .notify = .{ .{ .service = "nginx", .action = .reload } },
+        },
+        .@"/etc/nginx/conf.d/tls.conf" = .{
+            .source = "/srv/config/tls.conf",
+            .notify = .{ .{ .service = "nginx" } },  // .restart (default)
+        },
+    },
+    .services = .{
+        .nginx = .{},
+    },
+}
+.EE
+.PP
+Each entry names a
+.B service
+declared in the manifest's
+.B .services
+section, with state
+.BR .running ,
+and an
+.BR action :
+.B .restart
+(default) or
+.BR .reload .
+Anything else is an invalid manifest. A service declared
+.B .stopped
+cannot be notified: once stopped, it has no old configuration loaded.
+.PP
+Several changes notifying one service cause one action;
+.B .restart
+wins over
+.BR .reload .
+A service that was stopped is started instead, which loads the new
+configuration too. Enabling a service at boot does not count. A service
+without a reload fails a
+.B .reload
+rather than being restarted unasked.
+.PP
+If a resource notifying a service fails (with
+.BR allow_failure ),
+the service is left alone and counted as failed: restarting it with only part
+of its new configuration in place could break it. The owed action is kept
+for the next run. See
+.BR accord (1)
+for how owed actions survive an interrupted run.
 .SH ERROR HANDLING
 By default, accord stops on the first error (fail-fast). Override per-resource:
 .PP
