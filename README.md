@@ -38,7 +38,7 @@ Each [release](https://github.com/mateuszkwiatkowski/accord/releases) has one ar
 On glibc systems prefer the `gnu` archive: the static `musl` binary reads users and groups only from `/etc/passwd` and `/etc/group`, so accounts from LDAP, sssd or other NSS sources are invisible to it (for `.owner`, `.group` and the user resource).
 
 ```bash
-v=0.1.0 t=x86_64-linux-gnu
+v=0.2.0 t=x86_64-linux-gnu
 base=https://github.com/mateuszkwiatkowski/accord/releases/download/v$v
 curl -fLO "$base/accord-$v-$t.tar.gz" -fLO "$base/SHA256SUMS" -fLO "$base/SHA256SUMS.minisig"
 

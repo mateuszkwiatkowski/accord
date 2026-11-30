@@ -3,7 +3,7 @@
 All notable changes to accord. Versions follow [Semantic Versioning](https://semver.org);
 the release workflow publishes the section of the tagged version as its release notes.
 
-## [Unreleased]
+## [0.2.0] - 2026-11-30
 
 ### Added
 - `.notify` on packages, groups, users, directories and files: restart or reload a declared service when the resource changes. Requests coalesce (`.restart` wins over `.reload`); a stopped service is started instead
