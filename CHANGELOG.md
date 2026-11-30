@@ -3,6 +3,13 @@
 All notable changes to accord. Versions follow [Semantic Versioning](https://semver.org);
 the release workflow publishes the section of the tagged version as its release notes.
 
+## [Unreleased]
+
+### Changed
+- File replacements are staged privately and get their mode and ownership before being renamed into place; new files without a mode are 0600
+- File checks compare `source` contents; mode checks include setuid, setgid and sticky bits; pinned package versions are checked
+- A `.present` file without content or source is created empty if missing
+
 ## [0.1.0] - 2026-11-26
 
 First release.

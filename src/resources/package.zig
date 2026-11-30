@@ -18,7 +18,7 @@ pub const PackageResource = struct {
         defer arena.deinit();
         const allocator = arena.allocator();
 
-        const installed = try isInstalled(allocator, sys.io, pm, self.name);
+        const installed = try isInstalled(allocator, sys.io, pm, self.name, if (self.state == .installed) self.version else null);
         return if (installed == (self.state == .installed))
             .satisfied
         else
@@ -71,19 +71,29 @@ pub const PackageResource = struct {
 };
 
 /// Ask the package manager whether `name` is installed
-fn isInstalled(allocator: std.mem.Allocator, io: std.Io, pm: system.PkgManager, name: []const u8) !bool {
+fn isInstalled(allocator: std.mem.Allocator, io: std.Io, pm: system.PkgManager, name: []const u8, version: ?[]const u8) !bool {
     // FreeBSD ships only a bootstrap stub of pkg(8), which prompts to install
     // the real one on first use. Until then no package can be installed.
     if (pm == .pkg) {
         std.Io.Dir.accessAbsolute(io, "/usr/local/sbin/pkg", .{}) catch return false;
     }
 
+    const argv = if (version) |v| switch (pm) {
+        .apt => try allocator.dupe([]const u8, &.{ "dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", name }),
+        .apk => try checkArgv(allocator, pm, try std.fmt.allocPrint(allocator, "{s}={s}", .{ name, v })),
+        .dnf, .yum, .pkg => try checkArgv(allocator, pm, try std.fmt.allocPrint(allocator, "{s}-{s}", .{ name, v })),
+        else => return error.UnsupportedPkgManager,
+    } else try checkArgv(allocator, pm, name);
     const result = try std.process.run(allocator, io, .{
-        .argv = try checkArgv(allocator, pm, name),
+        .argv = argv,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
 
+    if (pm == .apt and version != null) {
+        const expected = try std.fmt.allocPrint(allocator, "installed {s}", .{version.?});
+        return result.term.success() and std.mem.eql(u8, result.stdout, expected);
+    }
     return switch (pm) {
         // dpkg-query also knows removed-but-not-purged packages; only
         // "install ok installed" means installed

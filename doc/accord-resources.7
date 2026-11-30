@@ -193,13 +193,13 @@ If both
 .B content
 and
 .B source
-are omitted, only permissions and ownership are managed (file must already exist).
+are omitted, a missing file is created empty. Existing content is left intact.
 .PP
-Mode, owner, and group are only applied if specified. Omitted attributes are not modified.
+New files default to owner-only access (0600 or more restrictive).
 .PP
-Changing file content preserves existing permissions unless
+Replacing file content preserves the destination's ordinary permission bits unless
 .B mode
-is specified.
+is specified. Set special bits explicitly if they are required.
 .SH DIRECTORY RESOURCE
 Ensure directories exist with correct permissions.
 .SS Attributes

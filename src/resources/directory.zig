@@ -44,7 +44,7 @@ pub const DirectoryResource = struct {
         // Check mode if specified
         if (self.mode) |desired_mode| {
             const stat = try dir.stat(io);
-            const actual_mode = stat.permissions.toMode() & 0o777;
+            const actual_mode = stat.permissions.toMode() & 0o7777;
             if (actual_mode != desired_mode) {
                 output.logDebug("Directory mode mismatch");
                 return .needs_change;
@@ -134,12 +134,6 @@ pub const DirectoryResource = struct {
                     }
                 };
 
-                // Set mode if specified
-                if (self.mode) |mode| {
-                    // Note: Can't use fchmod on directory fd on Linux, must use chmod with path
-                    try utils.chmod(io, self.path, mode);
-                }
-
                 // Set owner/group if specified
                 var uid: ?u32 = null;
                 var gid: ?u32 = null;
@@ -170,6 +164,8 @@ pub const DirectoryResource = struct {
                     };
                 }
 
+                // Ownership changes can clear setgid; apply the requested mode last.
+                if (self.mode) |mode| try utils.chmod(io, self.path, mode);
                 output.logApply("Directory", self.path, "created");
                 return .{
                     .state = .satisfied,

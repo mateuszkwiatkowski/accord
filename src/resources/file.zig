@@ -59,10 +59,17 @@ pub const FileResource = struct {
             }
         }
 
+        if (self.source) |src| {
+            const source = try std.Io.Dir.cwd().openFile(io, src, .{});
+            defer source.close(io);
+            if (!std.mem.eql(u8, &try hashFileContents(io, file), &try hashFileContents(io, source)))
+                return .needs_change;
+        }
+
         // Check mode if specified
         if (self.mode) |desired_mode| {
             const stat = try file.stat(io);
-            const actual_mode = stat.permissions.toMode() & 0o777;
+            const actual_mode = stat.permissions.toMode() & 0o7777;
             if (actual_mode != desired_mode) {
                 output.logDebug("File mode mismatch");
                 return .needs_change;
@@ -142,48 +149,7 @@ pub const FileResource = struct {
                 };
             },
             .present => {
-                // Write content atomically (temp file + rename)
-                if (self.content) |content| {
-                    try writeFileAtomic(io, self.path, content);
-                } else if (self.source) |src| {
-                    try copyFileAtomic(io, src, self.path);
-                }
-                // If neither content nor source, file must already exist (just set perms/ownership)
-
-                // Set mode if specified
-                if (self.mode) |mode| {
-                    try utils.chmod(io, self.path, mode);
-                }
-
-                // Set owner/group if specified
-                var uid: ?u32 = null;
-                var gid: ?u32 = null;
-
-                if (self.owner) |owner_spec| {
-                    uid = utils.resolveUid(owner_spec) catch |err| {
-                        output.logError("File", self.path, "Failed to resolve owner");
-                        return err;
-                    };
-                }
-
-                if (self.group) |group_spec| {
-                    gid = utils.resolveGid(group_spec) catch |err| {
-                        output.logError("File", self.path, "Failed to resolve group");
-                        return err;
-                    };
-                }
-
-                if (uid != null or gid != null) {
-                    utils.chown(self.path, uid, gid) catch |err| {
-                        const err_msg = std.fmt.allocPrint(
-                            std.heap.page_allocator,
-                            "Failed to change ownership: {s}",
-                            .{@errorName(err)},
-                        ) catch "Failed to change ownership";
-                        output.logError("File", self.path, err_msg);
-                        return err;
-                    };
-                }
+                try self.ensurePresent(io);
 
                 output.logApply("File", self.path, "created/updated");
                 return .{
@@ -192,6 +158,45 @@ pub const FileResource = struct {
                 };
             },
         }
+    }
+
+    fn ensurePresent(self: *FileResource, io: std.Io) !void {
+        const uid = if (self.owner) |s| try utils.resolveUid(s) else null;
+        const gid = if (self.group) |s| try utils.resolveGid(s) else null;
+        const dir = try std.Io.Dir.openDirAbsolute(io, std.fs.path.dirname(self.path) orelse return error.InvalidPath, .{});
+        defer dir.close(io);
+        const name = std.fs.path.basename(self.path);
+        const replace = self.content != null or self.source != null;
+        var mode = self.mode;
+        const existing = dir.openFile(io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (existing) |file| {
+            defer file.close(io);
+            if (!replace) return setMetadata(io, file, uid, gid, mode);
+            // Never implicitly transfer special bits to a replacement inode.
+            if (mode == null) mode = (try file.stat(io)).permissions.toMode() & 0o777;
+        }
+
+        var staged = try dir.createFileAtomic(io, name, .{ .permissions = .fromMode(0o600), .replace = replace });
+        defer staged.deinit(io);
+        if (self.content) |content| {
+            try staged.file.writeStreamingAll(io, content);
+        } else if (self.source) |src| {
+            const source = try std.Io.Dir.cwd().openFile(io, src, .{});
+            defer source.close(io);
+            var buf: [16384]u8 = undefined;
+            var offset: u64 = 0;
+            while (true) {
+                const n = try source.readPositional(io, &.{&buf}, offset);
+                if (n == 0) break;
+                try staged.file.writeStreamingAll(io, buf[0..n]);
+                offset += n;
+            }
+        }
+        try setMetadata(io, staged.file, uid, gid, mode);
+        if (replace) try staged.replace(io) else try staged.link(io);
     }
 
     /// Human-readable description
@@ -224,44 +229,9 @@ fn hashBytes(data: []const u8) [32]u8 {
     return hasher.finalResult();
 }
 
-/// Write file atomically: write to temp, then rename
-fn writeFileAtomic(io: std.Io, path: []const u8, content: []const u8) !void {
-    const allocator = std.heap.page_allocator;
-
-    // Create temp file path
-    const temp_path = try std.fmt.allocPrint(
-        allocator,
-        "{s}.accord-tmp-{d}",
-        .{ path, std.Io.Timestamp.now(io, .real).toMilliseconds() },
-    );
-    defer allocator.free(temp_path);
-
-    // Write to temp file
-    const temp_file = try std.Io.Dir.createFileAbsolute(io, temp_path, .{});
-    defer temp_file.close(io);
-    try temp_file.writeStreamingAll(io, content);
-
-    // Rename to final path (atomic on POSIX)
-    try std.Io.Dir.renameAbsolute(temp_path, path, io);
-}
-
-/// Copy file atomically: copy to temp, then rename
-fn copyFileAtomic(io: std.Io, source: []const u8, dest: []const u8) !void {
-    const allocator = std.heap.page_allocator;
-
-    // Create temp file path
-    const temp_path = try std.fmt.allocPrint(
-        allocator,
-        "{s}.accord-tmp-{d}",
-        .{ dest, std.Io.Timestamp.now(io, .real).toMilliseconds() },
-    );
-    defer allocator.free(temp_path);
-
-    // Copy to temp
-    try std.Io.Dir.copyFileAbsolute(source, temp_path, io, .{});
-
-    // Rename to final path (atomic on POSIX)
-    try std.Io.Dir.renameAbsolute(temp_path, dest, io);
+fn setMetadata(io: std.Io, file: std.Io.File, uid: ?u32, gid: ?u32, mode: ?u32) !void {
+    if (uid != null or gid != null) try file.setOwner(io, uid, gid);
+    if (mode) |m| try file.setPermissions(io, .fromMode(@intCast(m)));
 }
 
 // Tests
@@ -382,6 +352,29 @@ test "FileResource apply - creates file with content" {
     var buf: [100]u8 = undefined;
     const bytes_read = try f.readPositionalAll(std.testing.io, &buf, 0);
     try std.testing.expect(std.mem.eql(u8, buf[0..bytes_read], test_content));
+}
+
+test "present without content creates an empty file and corrects special bits without truncation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    const path = try std.fs.path.join(std.testing.allocator, &.{ dir, "managed" });
+    defer std.testing.allocator.free(path);
+    const sys: system.SystemInfo = .{ .os_family = .unknown, .pkg_manager = null, .init_system = null, .io = std.testing.io };
+    var f: FileResource = .{ .path = path };
+    _ = try f.apply(&sys, false);
+    f.content = "";
+    try std.testing.expectEqual(.satisfied, try f.check(&sys));
+    f.content = "keep";
+    f.mode = 0o4755;
+    _ = try f.apply(&sys, false);
+    f.content = null;
+    f.mode = 0o755;
+    try std.testing.expectEqual(.needs_change, try f.check(&sys));
+    _ = try f.apply(&sys, false);
+    f.content = "keep";
+    try std.testing.expectEqual(.satisfied, try f.check(&sys));
 }
 
 test "FileResource apply - removes file" {
@@ -624,4 +617,14 @@ test "FileResource apply - copy from source" {
     var buf: [100]u8 = undefined;
     const bytes_read = try dest_file.readPositionalAll(std.testing.io, &buf, 0);
     try std.testing.expect(std.mem.eql(u8, buf[0..bytes_read], test_content));
+    try std.testing.expectEqual(.satisfied, try file.check(&sys));
+    try std.Io.Dir.cwd().writeFile(sys.io, .{ .sub_path = source_path, .data = "changed" });
+    try std.testing.expectEqual(.needs_change, try file.check(&sys));
+    _ = try file.apply(&sys, false);
+    try std.testing.expectEqual(.satisfied, try file.check(&sys));
+    try std.Io.Dir.deleteFileAbsolute(sys.io, source_path);
+    try std.testing.expectError(error.FileNotFound, file.apply(&sys, false));
+    file.source = null;
+    file.content = "changed";
+    try std.testing.expectEqual(.satisfied, try file.check(&sys));
 }
