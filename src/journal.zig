@@ -149,18 +149,9 @@ pub const Journal = struct {
         try staged.file.writeStreamingAll(io, text.written());
         try staged.file.sync(io);
         try staged.replace(io);
-        try syncDir(io, dir);
+        try utils.syncDir(io, dir);
     }
 };
-
-fn syncDir(io: std.Io, dir: std.Io.Dir) !void {
-    // Not `dir.handle` itself: Linux and FreeBSD open directories O_PATH
-    // unless they are to be iterated, and fsync rejects O_PATH descriptors
-    var readable = try dir.openDir(io, ".", .{ .iterate = true });
-    defer readable.close(io);
-    const file: std.Io.File = .{ .handle = readable.handle, .flags = .{ .nonblocking = false } };
-    try file.sync(io);
-}
 
 /// The state directory, held for one run
 pub const State = struct {

@@ -616,6 +616,7 @@ test "Package install - newpkg" {
 **Implementation Notes**:
 - Uses SHA256 for content comparison (efficient for large files)
 - Atomic writes prevent partial file states
+- `ensurePresent` stages new content with `Staged` as `.<name>.accord-<hex>` in the target directory (exclusive create, 0600), sets owner and mode on the staged file, then `install` syncs it, renames it over the target and syncs the directory. The leading dot matters: sudo's `@includedir` reads every name without a dot, so Zig's `createFileAtomic` names (bare hex) would be read as sudoers while staged. Only creating an empty file still uses `createFileAtomic` + `link`
 - Owner/group resolution via `utils.zig` helper functions
 - See actual implementation below (simplified example from design phase):
 

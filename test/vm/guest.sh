@@ -89,6 +89,11 @@ check_files() {
 	accord apply files.zon
 	assert_perms "$dir/content.txt" "-rw-r----- daemon daemon"
 	printf 'hello from accord\n' | cmp -s - "$dir/content.txt" || fail "content.txt not restored"
+	# Updates are staged as .<name>.accord-* and renamed: none may be left
+	for f in "$dir"/.*.accord-*; do
+		[ ! -e "$f" ] || fail "staged file left behind: $f"
+	done
+	echo "ok: no staged files left"
 
 	rm -rf "$dir"
 }
