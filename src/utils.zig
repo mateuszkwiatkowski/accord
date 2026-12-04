@@ -92,12 +92,35 @@ pub fn getFileOwnership(path: []const u8) !struct { uid: u32, gid: u32 } {
 
 /// Make renames and deletions in `dir` durable
 pub fn syncDir(io: std.Io, dir: std.Io.Dir) !void {
+    var syncable = try openSyncable(io, dir);
+    defer syncable.close(io);
+    try fsyncDir(io, syncable);
+}
+
+/// A handle on `dir` that `fsyncDir` accepts. Opening it needs read
+/// permission on the directory, so open it before changing anything in it.
+pub fn openSyncable(io: std.Io, dir: std.Io.Dir) !std.Io.Dir {
     // Not `dir.handle` itself: Linux and FreeBSD open directories O_PATH
     // unless they are to be iterated, and fsync rejects O_PATH descriptors
-    var readable = try dir.openDir(io, ".", .{ .iterate = true });
-    defer readable.close(io);
-    const file: std.Io.File = .{ .handle = readable.handle, .flags = .{ .nonblocking = false } };
-    try file.sync(io);
+    return dir.openDir(io, ".", .{ .iterate = true });
+}
+
+/// fsync a directory opened with `openSyncable`. Through libc, not
+/// `File.sync`: std treats EINVAL as a bug (a panic in debug builds), but it
+/// is how filesystems that cannot sync directories (some FUSE, CIFS, 9p)
+/// answer, and there it means there is nothing more to do.
+pub fn fsyncDir(io: std.Io, syncable: std.Io.Dir) !void {
+    _ = io;
+    while (true) {
+        switch (c.errno(c.fsync(syncable.handle))) {
+            .SUCCESS, .INVAL, .OPNOTSUPP => return,
+            .INTR => continue,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .DQUOT => return error.DiskQuota,
+            else => |e| return std.posix.unexpectedErrno(e),
+        }
+    }
 }
 
 /// Run a changing command, letting its stderr through; true if it exits 0

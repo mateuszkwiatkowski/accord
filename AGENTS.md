@@ -616,7 +616,7 @@ test "Package install - newpkg" {
 **Implementation Notes**:
 - Uses SHA256 for content comparison (efficient for large files)
 - Atomic writes prevent partial file states
-- `ensurePresent` stages new content with `Staged` as `.<name>.accord-<hex>` in the target directory (exclusive create, 0600), sets owner and mode on the staged file, then `install` syncs it, renames it over the target and syncs the directory. The leading dot matters: sudo's `@includedir` reads every name without a dot, so Zig's `createFileAtomic` names (bare hex) would be read as sudoers while staged. Only creating an empty file still uses `createFileAtomic` + `link`
+- `ensurePresent` stages new content with `Staged` as `.<name>.accord-<hex>` in the target directory (exclusive create, 0600), sets owner and mode on the staged file, then `install` syncs it, opens the directory for fsync (before the rename, so a write-only directory fails with the target untouched), renames it over the target and syncs the directory (`error.InstalledNotSynced` if only that fails). `NameTooLong` falls back to `.accord-<hex>`. The leading dot matters: sudo's `@includedir` reads every name without a dot, so Zig's `createFileAtomic` names (bare hex) would be read as sudoers while staged. Only creating an empty file still uses `createFileAtomic` + `link`
 - Owner/group resolution via `utils.zig` helper functions
 - See actual implementation below (simplified example from design phase):
 
@@ -1064,7 +1064,7 @@ Zig **0.17.1**, pinned in `mise.toml` (`mise install`), `build.zig.zon` (`minimu
 - **Cross-compiling**: `zig build install test-bin -Dtarget=aarch64-linux-gnu|aarch64-linux-musl|aarch64-freebsd` builds `accord` and the unit test binary (`bin/accord-test`) for another OS; `scripts/vm-test.sh` relies on it. Anything using `std.c` types must compile for all three: `std.c.Stat` is `void` on Linux, so `utils.getFileOwnership` uses `statx` there.
 - **Version**: `build.zig` imports `.version` from `build.zig.zon` and passes it to the code as `@import("build_options").version` and to the man pages. It is the only place to change it.
 - **Man pages**: write `@VERSION@`/`@DATE@` in `.TH`; `zig build install` stamps them (`-Ddate=YYYY-MM-DD`). A content line starting with `.` (ZON examples) must be written `\&.` or mandoc drops it as an unknown macro. CI runs `mandoc -T lint -W warning` on the installed pages.
-- **Directory fsync**: open the directory with `.iterate = true` first (`journal.syncDir`); a plain `openDir` handle is `O_PATH` on Linux/FreeBSD and `fsync` on it panics with BADF.
+- **Directory fsync**: open the directory with `.iterate = true` first (`utils.openSyncable`); a plain `openDir` handle is `O_PATH` on Linux/FreeBSD and `fsync` on it panics with BADF. `utils.fsyncDir` calls libc `fsync`, not `File.sync`, which panics in debug builds on the EINVAL that filesystems unable to sync directories return; that EINVAL is treated as success.
 - **Detection line**: `--log-level=debug` prints `os_family=… pkg_manager=… init_system=… user_tool=…` from `SystemInfo.detect`; the VM `detect` check asserts on its exact format.
 
 Testing environments:
