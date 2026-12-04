@@ -146,7 +146,7 @@ Copy a `.conf` and fill in:
   accord reports a `.reload` delivered. The `actions` check pins this down.
 - **fsync needs a readable directory descriptor.** Linux and FreeBSD open
   directories `O_PATH` unless they are iterated, and fsync on those is EBADF
-  (a panic in Zig), so `journal.zig` reopens the state directory to sync it.
+  (a panic in Zig), so `utils.openSyncable` reopens a directory to sync it.
 - **download.freebsd.org can stall.** If `fetch` hangs, download the same file
   from a mirror into `~/.cache/accord-vm/downloads/` yourself; the pinned
   checksum still verifies it.

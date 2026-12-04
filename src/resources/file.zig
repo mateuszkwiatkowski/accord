@@ -149,10 +149,7 @@ pub const FileResource = struct {
                 };
             },
             .present => {
-                self.ensurePresent(io) catch |err| {
-                    if (err == error.InstalledNotSynced) output.logError("File", self.path, "new content is in place, but the directory sync failed: it may not survive a crash");
-                    return err;
-                };
+                try self.ensurePresent(io);
 
                 output.logApply("File", self.path, "created/updated");
                 return .{
@@ -207,7 +204,19 @@ pub const FileResource = struct {
             }
         }
         try setMetadata(io, staged.file, uid, gid, mode);
-        try staged.install(io, name);
+        staged.install(io, name) catch |err| {
+            var buf: [256]u8 = undefined;
+            switch (err) {
+                error.DirectoryNotReadable => output.logError("File", self.path, "cannot open its directory for reading, which syncing it needs: file left unchanged"),
+                error.InstalledNotSynced => output.logError("File", self.path, std.fmt.bufPrint(
+                    &buf,
+                    "new content is in place, but the directory sync failed ({s}): it may not survive a crash",
+                    .{@errorName(staged.sync_error.?)},
+                ) catch "new content is in place, but the directory sync failed: it may not survive a crash"),
+                else => {},
+            }
+            return err;
+        };
     }
 
     /// Human-readable description
@@ -228,6 +237,9 @@ pub const Staged = struct {
     name_len: usize = 0,
     file_open: bool = true,
     file_exists: bool = true,
+    /// Why the directory sync failed, after `install` returned
+    /// `error.InstalledNotSynced`
+    sync_error: ?anyerror = null,
 
     pub const prefix = ".accord-";
     const attempts = 16;
@@ -269,18 +281,26 @@ pub const Staged = struct {
     /// Rename the staged file over `dest`, durably: its contents are synced
     /// first, the directory after. Every error but `error.InstalledNotSynced`
     /// leaves `dest` as it was; that one means `dest` was replaced, but the
-    /// directory sync failed, so the rename may not survive a crash.
+    /// directory sync failed (cause in `sync_error`), so the rename may not
+    /// survive a crash.
     pub fn install(self: *Staged, io: std.Io, dest: []const u8) !void {
         try self.file.sync(io);
         self.file.close(io);
         self.file_open = false;
         // Before the rename: in a directory we may write but not read, this
-        // is what fails, and it must fail with `dest` untouched
-        var syncable = try utils.openSyncable(io, self.dir);
+        // is what fails (error.DirectoryNotReadable), and it must fail with
+        // `dest` untouched
+        var syncable = utils.openSyncable(io, self.dir) catch |err| return switch (err) {
+            error.AccessDenied, error.PermissionDenied => error.DirectoryNotReadable,
+            else => err,
+        };
         defer syncable.close(io);
         try self.dir.rename(self.name(), self.dir, dest, io);
         self.file_exists = false;
-        utils.fsyncDir(io, syncable) catch return error.InstalledNotSynced;
+        utils.fsyncDir(syncable) catch |err| {
+            self.sync_error = err;
+            return error.InstalledNotSynced;
+        };
     }
 
     /// Close and, unless installed, delete the staged file
@@ -835,7 +855,7 @@ test "a directory that cannot be synced fails the update before the rename" {
     const result = staged.install(io, "app.conf");
     staged.deinit(io);
     try t.tmp.dir.setFilePermissions(io, "d", .fromMode(0o700), .{});
-    try std.testing.expectError(error.AccessDenied, result);
+    try std.testing.expectError(error.DirectoryNotReadable, result);
 
     const bytes = try t.read("d/app.conf");
     defer std.testing.allocator.free(bytes);
