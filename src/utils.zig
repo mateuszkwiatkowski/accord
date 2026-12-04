@@ -90,6 +90,16 @@ pub fn getFileOwnership(path: []const u8) !struct { uid: u32, gid: u32 } {
     };
 }
 
+/// Make renames and deletions in `dir` durable
+pub fn syncDir(io: std.Io, dir: std.Io.Dir) !void {
+    // Not `dir.handle` itself: Linux and FreeBSD open directories O_PATH
+    // unless they are to be iterated, and fsync rejects O_PATH descriptors
+    var readable = try dir.openDir(io, ".", .{ .iterate = true });
+    defer readable.close(io);
+    const file: std.Io.File = .{ .handle = readable.handle, .flags = .{ .nonblocking = false } };
+    try file.sync(io);
+}
+
 /// Run a changing command, letting its stderr through; true if it exits 0
 pub fn run(io: std.Io, argv: []const []const u8) !bool {
     var child = try std.process.spawn(io, .{

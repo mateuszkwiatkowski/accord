@@ -3,6 +3,11 @@
 All notable changes to accord. Versions follow [Semantic Versioning](https://semver.org);
 the release workflow publishes the section of the tagged version as its release notes.
 
+## [Unreleased]
+
+### Changed
+- File updates are staged as `.<name>.accord-<random>` in the target directory (created exclusively, 0600) and renamed into place, with the contents and the directory synced. The dot keeps half-written files out of `/etc/sudoers.d` (sudo skips names with a dot), `cron.d` and `*.conf` globs; before, the temporary name had no dot and was read by sudo for as long as it existed
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

@@ -225,6 +225,19 @@ New files default to owner-only access (0600 or more restrictive).
 Replacing file content preserves the destination's ordinary permission bits unless
 .B mode
 is specified. Set special bits explicitly if they are required.
+.PP
+New content is written to a temporary file in the same directory, named
+.IR .<name>.accord\-<random> ,
+created exclusively with mode 0600. It gets its owner and mode there, and is
+then renamed over the file, so readers see either the old or the new file,
+never a partial one. Because the name starts with a dot, programs that read
+whole directories skip it: sudo's
+.B @includedir
+(which ignores names containing a dot), cron and run\-parts (which ignore
+dotfiles), and
+.I *.conf
+include globs. If accord is killed while writing, such a file can be left
+behind; it is safe to delete.
 .SH DIRECTORY RESOURCE
 Ensure directories exist with correct permissions.
 .SS Attributes
