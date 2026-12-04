@@ -227,7 +227,10 @@ Replacing file content preserves the destination's ordinary permission bits unle
 is specified. Set special bits explicitly if they are required.
 .PP
 New content is written to a temporary file in the same directory, named
-.IR .<name>.accord\-<random> ,
+.IR .<name>.accord\-<random>
+(or
+.I .accord\-<random>
+where the filesystem's names are too short for that),
 created exclusively with mode 0600. It gets its owner and mode there, and is
 then renamed over the file, so readers see either the old or the new file,
 never a partial one. Because the name starts with a dot, programs that read

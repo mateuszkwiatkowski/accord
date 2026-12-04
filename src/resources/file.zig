@@ -149,7 +149,10 @@ pub const FileResource = struct {
                 };
             },
             .present => {
-                try self.ensurePresent(io);
+                self.ensurePresent(io) catch |err| {
+                    if (err == error.InstalledNotSynced) output.logError("File", self.path, "new content is in place, but the directory sync failed: it may not survive a crash");
+                    return err;
+                };
 
                 output.logApply("File", self.path, "created/updated");
                 return .{
@@ -231,18 +234,25 @@ pub const Staged = struct {
 
     /// Create `.<dest>.accord-<kind><hex>` exclusively, mode 0600: never an
     /// existing file or a symlink someone planted. A taken name is retried
-    /// with the next nonce from `nonces` (`.next(io) u64`).
+    /// with the next nonce from `nonces` (`.next(io) u64`). On a filesystem
+    /// whose names are shorter than `max_name_bytes` (eCryptfs: 143), a name
+    /// too long falls back to `.accord-<kind><hex>`, without `dest`.
     pub fn create(io: std.Io, dir: std.Io.Dir, dest: []const u8, kind: []const u8, nonces: anytype) !Staged {
         var n = nonces;
         var staged: Staged = .{ .dir = dir, .file = undefined };
+        var base = dest;
         for (0..attempts) |_| {
-            const candidate = stagedName(&staged.name_buf, dest, kind, n.next(io));
+            const candidate = stagedName(&staged.name_buf, base, kind, n.next(io));
             staged.file = dir.createFile(io, candidate, .{
                 .exclusive = true,
                 .truncate = false,
                 .permissions = .fromMode(0o600),
             }) catch |err| switch (err) {
                 error.PathAlreadyExists => continue,
+                error.NameTooLong => if (base.len > 0) {
+                    base = "";
+                    continue;
+                } else return err,
                 else => return err,
             };
             staged.name_len = candidate.len;
@@ -257,14 +267,20 @@ pub const Staged = struct {
     }
 
     /// Rename the staged file over `dest`, durably: its contents are synced
-    /// first, the directory after
+    /// first, the directory after. Every error but `error.InstalledNotSynced`
+    /// leaves `dest` as it was; that one means `dest` was replaced, but the
+    /// directory sync failed, so the rename may not survive a crash.
     pub fn install(self: *Staged, io: std.Io, dest: []const u8) !void {
         try self.file.sync(io);
         self.file.close(io);
         self.file_open = false;
+        // Before the rename: in a directory we may write but not read, this
+        // is what fails, and it must fail with `dest` untouched
+        var syncable = try utils.openSyncable(io, self.dir);
+        defer syncable.close(io);
         try self.dir.rename(self.name(), self.dir, dest, io);
         self.file_exists = false;
-        try utils.syncDir(io, self.dir);
+        utils.fsyncDir(io, syncable) catch return error.InstalledNotSynced;
     }
 
     /// Close and, unless installed, delete the staged file
@@ -277,11 +293,12 @@ pub const Staged = struct {
 };
 
 /// `.<dest>.accord-<kind><16 hex digits>`, with `dest` shortened if needed
-/// to fit a file name
+/// to fit a file name; `.accord-<kind><16 hex digits>` for an empty `dest`
 fn stagedName(buf: []u8, dest: []const u8, kind: []const u8, nonce: u64) []const u8 {
     const room = buf.len - (1 + Staged.prefix.len + kind.len + 16);
     const base = dest[0..@min(dest.len, room)];
-    return std.fmt.bufPrint(buf, ".{s}{s}{s}{x:0>16}", .{ base, Staged.prefix, kind, nonce }) catch unreachable;
+    const dot = if (base.len > 0) "." else "";
+    return std.fmt.bufPrint(buf, "{s}{s}{s}{s}{x:0>16}", .{ dot, base, Staged.prefix, kind, nonce }) catch unreachable;
 }
 
 /// Staging-name nonces from the system's random source
@@ -722,16 +739,18 @@ const TmpFiles = struct {
     tmp: std.testing.TmpDir,
     buf: [std.fs.max_path_bytes]u8 = undefined,
     path_buf: [std.fs.max_path_bytes]u8 = undefined,
-    base: []const u8 = "",
+    // A length, not a slice of `buf`: `init` returns a copy, and a slice
+    // would still point into the copy on `init`'s stack
+    base_len: usize = 0,
 
     fn init() !TmpFiles {
         var t: TmpFiles = .{ .tmp = std.testing.tmpDir(.{}) };
-        t.base = t.buf[0..try t.tmp.dir.realPath(std.testing.io, &t.buf)];
+        t.base_len = try t.tmp.dir.realPath(std.testing.io, &t.buf);
         return t;
     }
 
     fn path(t: *TmpFiles, name: []const u8) []const u8 {
-        return std.fmt.bufPrint(&t.path_buf, "{s}/{s}", .{ t.base, name }) catch unreachable;
+        return std.fmt.bufPrint(&t.path_buf, "{s}/{s}", .{ t.buf[0..t.base_len], name }) catch unreachable;
     }
 
     fn write(t: *TmpFiles, name: []const u8, data: []const u8, mode: u32) !void {
@@ -789,6 +808,45 @@ test "staged names are dotfiles that fit a file name" {
     try std.testing.expectEqual(std.Io.Dir.max_name_bytes, name.len);
     try std.testing.expect(std.mem.startsWith(u8, name, ".xxx"));
     try std.testing.expect(std.mem.endsWith(u8, name, ".accord-prev-0000000000000007"));
+
+    // The fallback for filesystems with short names
+    try std.testing.expectEqualStrings(".accord-prev-0000000000000001", stagedName(&buf, "", "prev-", 1));
+}
+
+test "a directory that cannot be synced fails the update before the rename" {
+    // Root reads any directory
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const io = std.testing.io;
+    var t = try TmpFiles.init();
+    defer t.deinit();
+    try t.tmp.dir.createDir(io, "d", .fromMode(0o700));
+    try t.write("d/app.conf", "old\n", 0o644);
+    const before = try t.stat("d/app.conf");
+
+    var d = try t.tmp.dir.openDir(io, "d", .{});
+    defer d.close(io);
+    var staged = try Staged.create(io, d, "app.conf", "", RandomNonce{});
+    defer staged.deinit(io);
+    try staged.file.writeStreamingAll(io, "new\n");
+
+    // Writable and searchable, not readable: the file could be renamed, the
+    // directory not opened for fsync
+    try t.tmp.dir.setFilePermissions(io, "d", .fromMode(0o300), .{});
+    const result = staged.install(io, "app.conf");
+    staged.deinit(io);
+    try t.tmp.dir.setFilePermissions(io, "d", .fromMode(0o700), .{});
+    try std.testing.expectError(error.AccessDenied, result);
+
+    const bytes = try t.read("d/app.conf");
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("old\n", bytes);
+    try std.testing.expectEqual(before.inode, (try t.stat("d/app.conf")).inode);
+    var listing = try t.tmp.dir.openDir(io, "d", .{ .iterate = true });
+    defer listing.close(io);
+    var it = listing.iterate();
+    while (try it.next(io)) |e| {
+        try std.testing.expect(std.mem.indexOf(u8, e.name, Staged.prefix) == null);
+    }
 }
 
 test "a replaced file is staged as a dotfile and renamed into place" {
