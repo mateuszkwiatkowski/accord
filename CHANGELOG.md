@@ -6,7 +6,11 @@ the release workflow publishes the section of the tagged version as its release 
 ## [Unreleased]
 
 ### Changed
-- File updates are staged as `.<name>.accord-<random>` in the target directory (created exclusively, 0600) and renamed into place, with the contents and the directory synced. The dot keeps half-written files out of `/etc/sudoers.d` (sudo skips names with a dot), `cron.d` and `*.conf` globs; before, the temporary name had no dot and was read by sudo for as long as it existed. On filesystems with short names (eCryptfs) the name falls back to `.accord-<random>`. If the directory sync fails after the rename, the error says the new content is in place
+- File updates are staged as `.<name>.accord-<random>` in the target directory (created exclusively, 0600) and renamed into place, with the contents and the directory synced. The dot keeps half-written files out of `/etc/sudoers.d` (sudo skips names with a dot), `cron.d` and `*.conf` globs; before, the temporary name had no dot and was read by sudo for as long as it existed. On filesystems with short names (eCryptfs) the name falls back to `.accord-<random>`. If the directory sync fails after the rename, the error says the new content is in place, and why the sync failed
+- Replacing a file's content needs read permission on its directory, to sync it. Before, a directory that was writable but not readable (`-wx`) was enough; now the update fails with the file left unchanged and an error saying the directory cannot be read
+
+### Fixed
+- Saving the journal of owed service actions failed (`Unexpected`) on filesystems that cannot sync directories and answer `EINVAL` (some FUSE, CIFS and 9p mounts), so no resource with `.notify` could be applied with its state directory there. Such a directory sync is now skipped, with a debug log line
 
 ## [0.2.0] - 2026-11-30
 

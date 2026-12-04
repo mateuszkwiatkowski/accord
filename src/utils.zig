@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const output = @import("output.zig");
 
 // libc bindings for POSIX user/group lookup and stat (requires link_libc)
 const c = std.c;
@@ -94,7 +95,7 @@ pub fn getFileOwnership(path: []const u8) !struct { uid: u32, gid: u32 } {
 pub fn syncDir(io: std.Io, dir: std.Io.Dir) !void {
     var syncable = try openSyncable(io, dir);
     defer syncable.close(io);
-    try fsyncDir(io, syncable);
+    try fsyncDir(syncable);
 }
 
 /// A handle on `dir` that `fsyncDir` accepts. Opening it needs read
@@ -108,12 +109,16 @@ pub fn openSyncable(io: std.Io, dir: std.Io.Dir) !std.Io.Dir {
 /// fsync a directory opened with `openSyncable`. Through libc, not
 /// `File.sync`: std treats EINVAL as a bug (a panic in debug builds), but it
 /// is how filesystems that cannot sync directories (some FUSE, CIFS, 9p)
-/// answer, and there it means there is nothing more to do.
-pub fn fsyncDir(io: std.Io, syncable: std.Io.Dir) !void {
-    _ = io;
+/// answer, and there it means there is nothing more to do. Takes no `Io`:
+/// the call is a plain syscall, outside Io cancellation.
+pub fn fsyncDir(syncable: std.Io.Dir) !void {
     while (true) {
         switch (c.errno(c.fsync(syncable.handle))) {
-            .SUCCESS, .INVAL, .OPNOTSUPP => return,
+            .SUCCESS => return,
+            .INVAL, .OPNOTSUPP => {
+                output.logDebug("directory fsync not supported by this filesystem: skipped");
+                return;
+            },
             .INTR => continue,
             .IO => return error.InputOutput,
             .NOSPC => return error.NoSpaceLeft,

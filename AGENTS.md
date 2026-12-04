@@ -616,7 +616,7 @@ test "Package install - newpkg" {
 **Implementation Notes**:
 - Uses SHA256 for content comparison (efficient for large files)
 - Atomic writes prevent partial file states
-- `ensurePresent` stages new content with `Staged` as `.<name>.accord-<hex>` in the target directory (exclusive create, 0600), sets owner and mode on the staged file, then `install` syncs it, opens the directory for fsync (before the rename, so a write-only directory fails with the target untouched), renames it over the target and syncs the directory (`error.InstalledNotSynced` if only that fails). `NameTooLong` falls back to `.accord-<hex>`. The leading dot matters: sudo's `@includedir` reads every name without a dot, so Zig's `createFileAtomic` names (bare hex) would be read as sudoers while staged. Only creating an empty file still uses `createFileAtomic` + `link`
+- `ensurePresent` stages new content with `Staged` as `.<name>.accord-<hex>` in the target directory (exclusive create, 0600), sets owner and mode on the staged file, then `install` syncs it, opens the directory for fsync (before the rename, so a write-only directory fails with `error.DirectoryNotReadable` and the target untouched), renames it over the target and syncs the directory (`error.InstalledNotSynced` if only that fails; the cause is in `Staged.sync_error`). `NameTooLong` falls back to `.accord-<hex>`. The leading dot matters: sudo's `@includedir` reads every name without a dot, so Zig's `createFileAtomic` names (bare hex) would be read as sudoers while staged. Only creating an empty file still uses `createFileAtomic` + `link`
 - Owner/group resolution via `utils.zig` helper functions
 - See actual implementation below (simplified example from design phase):
 
@@ -1153,7 +1153,7 @@ defer allocator.free(msg);
 - ✓ Service resource (state and enabled management)
 - ✓ User resource (uid, primary/supplementary groups, membership, shell, home)
 - ✓ Group resource (gid, state)
-- ✓ Unit and integration tests (143 tests)
+- ✓ Unit and integration tests (149 tests)
 - ✓ Notifications: `.notify` restarts/reloads services, durably (journal in the state dir), `accord pending`
 - ✓ CLI with proper flags and exit codes
 
